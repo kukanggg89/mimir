@@ -30,9 +30,14 @@ type coldSelection struct {
 	candidates []coldCandidateSeries
 	// How many candidates the selection had at most, which give clears.
 	written int
+	// The series of a block a select looks at, when the block doesn't keep them.
+	room []uint32
 }
 
 var coldSelections sync.Pool
+
+// maxColdRoom is the most candidates a selection kept for another query has room for.
+const maxColdRoom = 1 << 16
 
 func takeColdSelection() *coldSelection {
 	if selection, ok := coldSelections.Get().(*coldSelection); ok {
@@ -99,6 +104,9 @@ func (c *coldSelection) give() {
 		}
 	}
 	c.written = 0
+	if cap(c.room) > maxColdRoom {
+		c.room = nil
+	}
 	coldSelections.Put(c)
 }
 
@@ -117,7 +125,7 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 	// One for every series, as matches gets its address and so it lives on the heap: made at the first candidate, as
 	// most calls skip every block.
 	var series *coldSeries
-	selector := coldSelector{id: coldKey, matchers: coldLabels, parts: coldParts}
+	selector := coldSelector{id: coldKey, matchers: coldLabels, parts: coldParts, room: &into.room}
 	var hits, misses int64
 	if len(coldParts) > 0 {
 		selector.verified = &coldParts[0]
@@ -140,8 +148,19 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 		} else {
 			misses++
 		}
+		if len(candidates) == 0 {
+			continue
+		}
+		// Only a table a select has candidates in has its series' spans made: they are memory for each of its series.
+		spans := table.seriesSpans()
+		window := spans.rangeOf(start, end)
 		for position, index := range candidates {
 			if labelsChecked && matchedBits&(uint64(1)<<position) == 0 {
+				continue
+			}
+			// The series' span, where its chunk list would be decoded: most of a merged block's ended long before.
+			verdict := window.verdict(spans.of(index))
+			if verdict == spanOutside {
 				continue
 			}
 			// A hash comparison, where the rest decodes the series.
@@ -152,7 +171,7 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 				series = new(coldSeries)
 			}
 			*series = block.seriesIn(table, int(index))
-			if !series.hasData(start, end) {
+			if !spans.hasData(verdict, index, series, start, end) {
 				continue
 			}
 			if !setsComputed && !labelsChecked {
@@ -214,11 +233,24 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 			candidate := into.candidate(series.labelsInto(&labelBuf))
 			hash := block.labelsHash(table, int(index))
 			it := series.chunkIter()
+			if verdict != spanUnknown {
+				for chunk, more := it.next(); more; chunk, more = it.next() {
+					if chunk.MinTime <= end && chunk.MaxTime >= start && kept.keepsSeries(chunk, shard, hash) {
+						candidate.chunks = append(candidate.chunks, chunk)
+					}
+				}
+				continue
+			}
+			// Every chunk is decoded, which tells the span of a series that had none: in a loop of its own, as keeping
+			// the bounds in the loop of the series that have one cost it a few percent.
+			minTime, maxTime := int64(math.MaxInt64), int64(math.MinInt64)
 			for chunk, more := it.next(); more; chunk, more = it.next() {
+				minTime, maxTime = min(minTime, chunk.MinTime), max(maxTime, chunk.MaxTime)
 				if chunk.MinTime <= end && chunk.MaxTime >= start && kept.keepsSeries(chunk, shard, hash) {
 					candidate.chunks = append(candidate.chunks, chunk)
 				}
 			}
+			spans.keep(index, minTime, maxTime)
 		}
 	}
 	countColdCandidates(cold.metricStripe, hits, misses)

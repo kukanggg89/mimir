@@ -73,6 +73,9 @@ type coldTenantIndex struct {
 	// its postings, which on a block of a cold file is a cache miss per step.
 	nameFilterOnce sync.Once
 	nameFilter     []uint64
+	// Each series' span, made by the first select with candidates in the table. Last, and behind a pointer: the table
+	// keeps the size and layout it had, as lookups that read the tables of every block were a tenth slower otherwise.
+	spans atomic.Pointer[coldSpans]
 }
 
 type coldMetricName struct {
@@ -711,6 +714,8 @@ type coldSelector struct {
 	matchers []compiledMatcher
 	parts    []selectorPart
 	verified *selectorPart
+	// Where the candidates the blocks don't keep are copied, which each block's then reuse.
+	room *[]uint32
 }
 
 // same reports whether parts are the selector's.
@@ -755,8 +760,12 @@ func (b *coldBlock) lookupCandidatesIn(table *coldTenantIndex, tenant string, se
 		}
 		return cached.list, true, cached.matched, cached.matchedSet
 	}
-	list := b.candidates(tenant, matchers)
+	list, _, inRoom := b.candidatesInto(tenant, matchers, selector.room)
 	if !ok && len(list) <= maxCachedCandidates {
+		if inRoom {
+			// The next block's candidates go in the room.
+			list = slices.Clone(list)
+		}
 		table.candidatesLock.Lock()
 		table.keepCandidates(selector.id, cachedCandidates{parts: selector.keptParts(), list: list})
 		table.candidatesLock.Unlock()
@@ -929,10 +938,18 @@ func (b *coldBlock) candidates(tenant string, matchers []compiledMatcher) []uint
 // candidatesSatisfying is candidates, with the index of a matcher every candidate is known to satisfy, or -1: a name
 // regex's candidates are the series of the names it accepts, which a caller needn't check it against again.
 func (b *coldBlock) candidatesSatisfying(tenant string, matchers []compiledMatcher) ([]uint32, int) {
-	satisfied := -1
+	list, satisfied, _ := b.candidatesInto(tenant, matchers, nil)
+	return list, satisfied
+}
+
+// candidatesInto is candidatesSatisfying with the candidates it copies, from the postings or of every series, in room
+// when it isn't nil, which inRoom then says: a select of a metric of many series made a new list of them in every block
+// of every query, which with collecting their memory again was a third of what the select cost.
+func (b *coldBlock) candidatesInto(tenant string, matchers []compiledMatcher, room *[]uint32) (list []uint32, satisfied int, inRoom bool) {
+	satisfied = -1
 	table := b.tenant(tenant)
 	if table == nil {
-		return nil, satisfied
+		return nil, satisfied, false
 	}
 	// The lists are measured, and only the smallest is read: the others were copied just to be left out.
 	var best []uint32
@@ -970,7 +987,7 @@ func (b *coldBlock) candidatesSatisfying(tenant string, matchers []compiledMatch
 		}
 	}
 	if hasBest {
-		best = make([]uint32, 0, bestSize)
+		best, inRoom = roomFor(room, bestSize)
 		for _, offset := range bestLists {
 			best = b.list(table, offset, best)
 		}
@@ -979,7 +996,7 @@ func (b *coldBlock) candidatesSatisfying(tenant string, matchers []compiledMatch
 			best = slices.Compact(best)
 		}
 		if len(best) == 0 {
-			best = nil
+			best, inRoom = nil, false
 		}
 	}
 	if !hasBest {
@@ -989,7 +1006,7 @@ func (b *coldBlock) candidatesSatisfying(tenant string, matchers []compiledMatch
 			if name, ok := matcher.labelName(); ok && name == metricNameLabel && matcher.kind != kindEqual {
 				list := b.nameMatchesOf(table, matcher)
 				if !hasBest || len(list) < len(best) {
-					best, hasBest, satisfied = list, true, index
+					best, hasBest, satisfied, inRoom = list, true, index, false
 				}
 			}
 		}
@@ -998,19 +1015,30 @@ func (b *coldBlock) candidatesSatisfying(tenant string, matchers []compiledMatch
 			if name, ok := matcher.labelName(); ok && name != metricNameLabel && matcher.kind != kindEqual && !matcher.matchesValue("") {
 				list := b.withLabel(table, name)
 				if !hasBest || len(list) < len(best) {
-					best, hasBest, satisfied = list, true, -1
+					best, hasBest, satisfied, inRoom = list, true, -1, false
 				}
 			}
 		}
 	}
 	if hasBest {
-		return best, satisfied
+		return best, satisfied, inRoom
 	}
-	all := make([]uint32, table.seriesCount)
-	for index := range all {
-		all[index] = uint32(index)
+	all, inRoom := roomFor(room, table.seriesCount)
+	for index := range table.seriesCount {
+		all = append(all, uint32(index))
 	}
-	return all, -1
+	return all, -1, inRoom
+}
+
+// roomFor returns an empty list with room for size candidates, in room when it isn't nil, which it grows.
+func roomFor(room *[]uint32, size int) ([]uint32, bool) {
+	if room == nil {
+		return make([]uint32, 0, size), false
+	}
+	if cap(*room) < size {
+		*room = make([]uint32, 0, size)
+	}
+	return (*room)[:0], true
 }
 
 // labelsHash returns the labels hash of the series at index, like the head's series hash.
@@ -1232,6 +1260,8 @@ func (blocks coldView) matchingIndexed(tenant string, matchers []compiledMatcher
 	// One for every series, as visit gets its address and so it lives on the heap: made at the first candidate, as most
 	// calls skip every block.
 	var series *coldSeries
+	// The blocks' candidates, one block's after the other's.
+	var room []uint32
 	for _, block := range blocks {
 		if !block.overlaps(tenant, start, end) {
 			continue
@@ -1240,12 +1270,22 @@ func (blocks coldView) matchingIndexed(tenant string, matchers []compiledMatcher
 		if byName && !block.mayHaveName(table, nameHash) {
 			continue
 		}
-		for _, index := range block.candidates(tenant, matchers) {
+		candidates, _, _ := block.candidatesInto(tenant, matchers, &room)
+		if len(candidates) == 0 {
+			continue
+		}
+		spans := table.seriesSpans()
+		window := spans.rangeOf(start, end)
+		for _, index := range candidates {
+			verdict := window.verdict(spans.of(index))
+			if verdict == spanOutside {
+				continue
+			}
 			if series == nil {
 				series = new(coldSeries)
 			}
 			*series = block.seriesIn(table, int(index))
-			if series.hasData(start, end) && matches(series, matchers) {
+			if spans.hasData(verdict, index, series, start, end) && matches(series, matchers) {
 				visit(table, int(index), series)
 			}
 		}
