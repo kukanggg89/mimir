@@ -304,3 +304,19 @@ func withoutRefLeaksInstrumentation(b *testing.B) {
 		mimirpb.CustomCodecConfig{InstrumentRefLeaksConfig: mimirpb.InstrumentRefLeaksConfig{Percentage: 100}}.RegisterGlobally(prometheus.NewRegistry())
 	})
 }
+
+// BenchmarkReadRW2 reads records of distinct series, as an ingester's partition carries them, without appending: the
+// symbols each record has of its own are what reading one copies.
+func BenchmarkReadRW2(b *testing.B) {
+	records := rw2Records(b, 0, 200_000, 2000, 15_000)
+	b.ReportAllocs()
+	at := 0
+	for b.Loop() {
+		record, err := ReadRW2(records[at], ingest.V2CommonSymbols.GetSlice(), ingest.V2RecordSymbolOffset)
+		if err != nil {
+			b.Fatal(err)
+		}
+		record.Release()
+		at = (at + 1) % len(records)
+	}
+}
