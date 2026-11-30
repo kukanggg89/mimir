@@ -999,9 +999,6 @@ func (p *partitionHandler) publishSnapshot(ctx context.Context) error {
 	return nil
 }
 
-// findEndOffset retrieves the end offset for the given topic using the provided Kafka client.
-// This offset is the offset of the "next" message in the topic, so if it's 0, there are no messages yet.
-// https://github.com/grafana/mimir/blob/392588b98e386c0fd7cdd549a54e5f06d3155bc2/pkg/storage/ingest/DESIGN.md
 // fetchesErrIgnoringDataLoss returns the first fetch error that isn't a *kgo.ErrDataLoss, and whether the fetches
 // reported data loss. The client resumes consuming after data loss by itself, so data loss is only logged.
 func fetchesErrIgnoringDataLoss(fetches kgo.Fetches, logger log.Logger) (dataLoss bool, firstErr error) {
@@ -1019,6 +1016,9 @@ func fetchesErrIgnoringDataLoss(fetches kgo.Fetches, logger log.Logger) (dataLos
 	return dataLoss, firstErr
 }
 
+// findEndOffset retrieves the end offset for the given topic using the provided Kafka client.
+// This offset is the offset of the "next" message in the topic, so if it's 0, there are no messages yet.
+// https://github.com/grafana/mimir/blob/392588b98e386c0fd7cdd549a54e5f06d3155bc2/pkg/storage/ingest/DESIGN.md
 func findEndOffset(ctx context.Context, client *kgo.Client, topic string, partition int32) (int64, error) {
 	readAdmin := kadm.NewClient(client)
 
