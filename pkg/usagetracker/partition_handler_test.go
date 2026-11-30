@@ -913,3 +913,44 @@ type erroringBucket struct {
 func (b *erroringBucket) Get(context.Context, string) (io.ReadCloser, error) {
 	return nil, b.err
 }
+
+// Checks that data loss errors are reported but not returned, and that the first other fetch error is returned.
+func TestFetchesErrIgnoringDataLoss(t *testing.T) {
+	errDataLoss := &kgo.ErrDataLoss{Topic: eventsTopic, Partition: 0, ConsumedTo: 10, ResetTo: 5}
+	fetches := func(errs ...error) kgo.Fetches {
+		partitions := make([]kgo.FetchPartition, 0, len(errs))
+		for i, err := range errs {
+			partitions = append(partitions, kgo.FetchPartition{Partition: int32(i), Err: err})
+		}
+		return kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: eventsTopic, Partitions: partitions}}}}
+	}
+
+	for name, tc := range map[string]struct {
+		fetches          kgo.Fetches
+		expectedDataLoss bool
+		expectedErr      error
+	}{
+		"no errors": {
+			fetches: fetches(nil),
+		},
+		"only data loss": {
+			fetches:          fetches(errDataLoss),
+			expectedDataLoss: true,
+		},
+		"data loss and another error": {
+			fetches:          fetches(errDataLoss, context.DeadlineExceeded),
+			expectedDataLoss: true,
+			expectedErr:      context.DeadlineExceeded,
+		},
+		"returns the first other error": {
+			fetches:     fetches(context.DeadlineExceeded, context.Canceled),
+			expectedErr: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dataLoss, err := fetchesErrIgnoringDataLoss(tc.fetches, log.NewNopLogger())
+			require.Equal(t, tc.expectedDataLoss, dataLoss)
+			require.Equal(t, tc.expectedErr, err)
+		})
+	}
+}

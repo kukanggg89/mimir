@@ -322,8 +322,13 @@ func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.
 
 	// Start reading the last snapshot.
 	fetches := p.snapshotsKafkaReader.PollFetches(ctx)
-	if err := fetches.Err(); err != nil {
+	dataLoss, err := fetchesErrIgnoringDataLoss(fetches, p.logger)
+	if err != nil {
 		return 0, fmt.Errorf("failed to retrieve last snapshot: %w", err)
+	}
+	if fetches.Empty() && dataLoss {
+		level.Warn(p.logger).Log("msg", "lost snapshot records, not loading snapshot", "topic", snapshotsTopic)
+		return 0, nil
 	}
 	if fetches.Empty() {
 		return 0, fmt.Errorf("didn't get any snapshot records from topic %s", snapshotsTopic)
@@ -525,7 +530,7 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 		fetches := p.eventsKafkaReader.PollRecords(pollCtx, p.cfg.MaxEventsFetchSize)
 		cancel()
 
-		if err := fetches.Err(); err != nil {
+		if _, err := fetchesErrIgnoringDataLoss(fetches, p.logger); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				level.Info(p.logger).Log("msg", "didn't receive events to load within timeout, retrying", "start_offset", eventsOffset, "last_event_offset", lastEventOffset, "last_expected_event_offset", lastExpectedEventOffset)
 				continue
@@ -997,6 +1002,23 @@ func (p *partitionHandler) publishSnapshot(ctx context.Context) error {
 // findEndOffset retrieves the end offset for the given topic using the provided Kafka client.
 // This offset is the offset of the "next" message in the topic, so if it's 0, there are no messages yet.
 // https://github.com/grafana/mimir/blob/392588b98e386c0fd7cdd549a54e5f06d3155bc2/pkg/storage/ingest/DESIGN.md
+// fetchesErrIgnoringDataLoss returns the first fetch error that isn't a *kgo.ErrDataLoss, and whether the fetches
+// reported data loss. The client resumes consuming after data loss by itself, so data loss is only logged.
+func fetchesErrIgnoringDataLoss(fetches kgo.Fetches, logger log.Logger) (dataLoss bool, firstErr error) {
+	fetches.EachError(func(topic string, partition int32, err error) {
+		var errDataLoss *kgo.ErrDataLoss
+		if errors.As(err, &errDataLoss) {
+			dataLoss = true
+			level.Warn(logger).Log("msg", "lost records, consuming continues from the reset offset", "topic", topic, "partition", partition, "err", err)
+			return
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	})
+	return dataLoss, firstErr
+}
+
 func findEndOffset(ctx context.Context, client *kgo.Client, topic string, partition int32) (int64, error) {
 	readAdmin := kadm.NewClient(client)
 
