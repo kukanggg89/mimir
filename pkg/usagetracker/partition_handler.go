@@ -320,15 +320,27 @@ func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.
 		return 0, nil
 	}
 
-	// Start reading the last snapshot.
-	fetches := p.snapshotsKafkaReader.PollFetches(ctx)
-	dataLoss, err := fetchesErrIgnoringDataLoss(fetches, p.logger)
-	if err != nil {
-		return 0, fmt.Errorf("failed to retrieve last snapshot: %w", err)
-	}
-	if fetches.Empty() && dataLoss {
-		level.Warn(p.logger).Log("msg", "lost snapshot records, not loading snapshot", "topic", snapshotsTopic)
-		return 0, nil
+	// Start reading the last snapshot. On data loss, the client returns the error alone and resumes from
+	// ErrDataLoss.ResetTo on the next poll, so poll again if there are records from there on.
+	var fetches kgo.Fetches
+	for {
+		fetches = p.snapshotsKafkaReader.PollFetches(ctx)
+		dataLoss, err := fetchesErrIgnoringDataLoss(fetches, p.logger)
+		if err != nil {
+			return 0, fmt.Errorf("failed to retrieve last snapshot: %w", err)
+		}
+		if !fetches.Empty() || dataLoss == nil {
+			break
+		}
+
+		endOffset, err := findEndOffset(ctx, p.snapshotsKafkaReader, snapshotsTopic, p.partitionID)
+		if err != nil {
+			return 0, errors.Wrapf(err, "failed to find end offset for topic %s", snapshotsTopic)
+		}
+		if dataLoss.ResetTo >= endOffset {
+			level.Warn(p.logger).Log("msg", "lost snapshot records and there are no records left, not loading snapshot", "topic", snapshotsTopic, "reset_offset", dataLoss.ResetTo, "end_offset", endOffset)
+			return 0, nil
+		}
 	}
 	if fetches.Empty() {
 		return 0, fmt.Errorf("didn't get any snapshot records from topic %s", snapshotsTopic)
@@ -530,7 +542,17 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 		fetches := p.eventsKafkaReader.PollRecords(pollCtx, p.cfg.MaxEventsFetchSize)
 		cancel()
 
-		if _, err := fetchesErrIgnoringDataLoss(fetches, p.logger); err != nil {
+		dataLoss, err := fetchesErrIgnoringDataLoss(fetches, p.logger)
+		if dataLoss != nil {
+			// Kafka truncated the log, so the offsets up to the end offset found above may no longer exist.
+			// Catch up to the new end offset instead of waiting for them.
+			newEndOffset, err := findEndOffset(ctx, p.eventsKafkaReader, p.cfg.EventsStorageReader.Topic, p.partitionID)
+			if err != nil {
+				return errors.Wrapf(err, "failed to find end offset for topic %s", p.cfg.EventsStorageReader.Topic)
+			}
+			lastExpectedEventOffset = min(lastExpectedEventOffset, newEndOffset-1)
+		}
+		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				level.Info(p.logger).Log("msg", "didn't receive events to load within timeout, retrying", "start_offset", eventsOffset, "last_event_offset", lastEventOffset, "last_expected_event_offset", lastExpectedEventOffset)
 				continue
@@ -999,13 +1021,13 @@ func (p *partitionHandler) publishSnapshot(ctx context.Context) error {
 	return nil
 }
 
-// fetchesErrIgnoringDataLoss returns the first fetch error that isn't a *kgo.ErrDataLoss, and whether the fetches
-// reported data loss. The client resumes consuming after data loss by itself, so data loss is only logged.
-func fetchesErrIgnoringDataLoss(fetches kgo.Fetches, logger log.Logger) (dataLoss bool, firstErr error) {
+// fetchesErrIgnoringDataLoss returns the first fetch error that isn't a *kgo.ErrDataLoss, and the last data loss error.
+// The client resumes consuming after data loss by itself, from ErrDataLoss.ResetTo, so data loss is only logged.
+func fetchesErrIgnoringDataLoss(fetches kgo.Fetches, logger log.Logger) (dataLoss *kgo.ErrDataLoss, firstErr error) {
 	fetches.EachError(func(topic string, partition int32, err error) {
 		var errDataLoss *kgo.ErrDataLoss
 		if errors.As(err, &errDataLoss) {
-			dataLoss = true
+			dataLoss = errDataLoss
 			level.Warn(logger).Log("msg", "lost records, consuming continues from the reset offset", "topic", topic, "partition", partition, "err", err)
 			return
 		}

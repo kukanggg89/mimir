@@ -21,7 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.uber.org/atomic"
 
 	"github.com/grafana/mimir/pkg/storage/bucket"
@@ -615,6 +618,187 @@ func TestPartitionHandler(t *testing.T) {
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
 
+	t.Run("snapshot is loaded after Kafka reports lost snapshot records", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		h := newPartitionHandlerTestHelper(t)
+		h.limiter[tenantID] = 3
+
+		// Publish two snapshot records.
+		ph1 := h.newHandler(t)
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph1))
+		requireTrackSeries(t, ph1, tenantID, []uint64{1, 2}, noRejected)
+		h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{1, 2}})
+		for range 2 {
+			require.NoError(t, ph1.publishSnapshot(ctx))
+			h.expectEvents(t, expectedSnapshotEvent{})
+		}
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
+
+		// Delete the first record, like retention does. With a single record left, the client starts at the log start
+		// with its leader epoch, which it needs to validate the offset and report data loss.
+		adm := kadm.NewClient(h.snapshotsKafkaWriter)
+		deleted, err := adm.DeleteRecords(ctx, kadm.Offsets{snapshotsMetadataTopic: {0: {Topic: snapshotsMetadataTopic, Partition: 0, At: 1}}})
+		require.NoError(t, err)
+		require.NoError(t, deleted.Error())
+
+		// The new partition handler reads the last snapshot record, at offset 1. Fence its first fetch, then answer the
+		// epoch validation as if the log ends at offset 0. The client reports data loss and returns the error alone.
+		snapshotsTopicID := h.cluster.TopicInfo(snapshotsMetadataTopic).TopicID
+		h.cluster.ControlKey(kmsg.Fetch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			fetchReq := req.(*kmsg.FetchRequest)
+			resp := fetchReq.ResponseKind().(*kmsg.FetchResponse)
+			for _, reqTopic := range fetchReq.Topics {
+				if reqTopic.Topic != snapshotsMetadataTopic && reqTopic.TopicID != snapshotsTopicID {
+					continue
+				}
+				respTopic := kmsg.NewFetchResponseTopic()
+				respTopic.Topic, respTopic.TopicID = reqTopic.Topic, reqTopic.TopicID
+				for _, reqPartition := range reqTopic.Partitions {
+					respPartition := kmsg.NewFetchResponseTopicPartition()
+					respPartition.Partition = reqPartition.Partition
+					respPartition.ErrorCode = kerr.FencedLeaderEpoch.Code
+					respTopic.Partitions = append(respTopic.Partitions, respPartition)
+				}
+				resp.Topics = append(resp.Topics, respTopic)
+			}
+			return resp, nil, len(resp.Topics) > 0
+		})
+		h.cluster.ControlKey(kmsg.OffsetForLeaderEpoch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			epochReq := req.(*kmsg.OffsetForLeaderEpochRequest)
+			resp := epochReq.ResponseKind().(*kmsg.OffsetForLeaderEpochResponse)
+			for _, reqTopic := range epochReq.Topics {
+				if reqTopic.Topic != snapshotsMetadataTopic {
+					return nil, nil, false
+				}
+				respTopic := kmsg.NewOffsetForLeaderEpochResponseTopic()
+				respTopic.Topic = reqTopic.Topic
+				for _, reqPartition := range reqTopic.Partitions {
+					respPartition := kmsg.NewOffsetForLeaderEpochResponseTopicPartition()
+					respPartition.Partition = reqPartition.Partition
+					respPartition.LeaderEpoch = reqPartition.LeaderEpoch
+					respPartition.EndOffset = 0
+					respTopic.Partitions = append(respTopic.Partitions, respPartition)
+				}
+				resp.Topics = append(resp.Topics, respTopic)
+			}
+			return resp, nil, true
+		})
+
+		ph2 := h.newHandler(t)
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph2))
+		require.False(t, ph2.loadedLastSnapshotTimestamp.IsZero(), "the snapshot should be loaded after the data loss")
+		requirePerTenantSeries(t, ph2, map[string]uint64{tenantID: 2})
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph2))
+	})
+
+	t.Run("startup doesn't wait for events that Kafka lost", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		h := newPartitionHandlerTestHelper(t)
+		h.limiter[tenantID] = 3
+
+		// Publish one series created event, at offset 0, and no snapshot.
+		ph1 := h.newHandler(t)
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph1))
+		requireTrackSeries(t, ph1, tenantID, []uint64{1, 2}, noRejected)
+		h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{1, 2}})
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
+		// Stop the helper's reader, so only the new partition handler fetches the events topic.
+		h.eventsKafkaReader.PauseFetchPartitions(map[string][]int32{eventsTopic: {0}})
+
+		// The first end offset lookup says the log ends at offset 6, as it did before Kafka truncated it.
+		var listedEndOffset, fencedFetch, answeredEpoch atomic.Bool
+		h.cluster.ControlKey(kmsg.ListOffsets.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			listReq := req.(*kmsg.ListOffsetsRequest)
+			if len(listReq.Topics) != 1 || listReq.Topics[0].Topic != eventsTopic || listReq.Topics[0].Partitions[0].Timestamp != -1 {
+				return nil, nil, false
+			}
+			resp := listReq.ResponseKind().(*kmsg.ListOffsetsResponse)
+			respTopic := kmsg.NewListOffsetsResponseTopic()
+			respTopic.Topic = eventsTopic
+			for _, reqPartition := range listReq.Topics[0].Partitions {
+				respPartition := kmsg.NewListOffsetsResponseTopicPartition()
+				respPartition.Partition = reqPartition.Partition
+				respPartition.Timestamp = -1
+				respPartition.LeaderEpoch = 0
+				if reqPartition.Partition == 0 {
+					respPartition.Offset = 6
+				}
+				respTopic.Partitions = append(respTopic.Partitions, respPartition)
+			}
+			resp.Topics = append(resp.Topics, respTopic)
+			listedEndOffset.Store(true)
+			return resp, nil, true
+		})
+
+		// After the new partition handler reads offset 0, fence its fetch of offset 1, then answer the epoch validation
+		// as if the log ends at offset 0. The client reports data loss and resets to offset 0.
+		eventsTopicID := h.cluster.TopicInfo(eventsTopic).TopicID
+		h.cluster.ControlKey(kmsg.Fetch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			fetchReq := req.(*kmsg.FetchRequest)
+			resp := fetchReq.ResponseKind().(*kmsg.FetchResponse)
+			for _, reqTopic := range fetchReq.Topics {
+				if reqTopic.Topic != eventsTopic && reqTopic.TopicID != eventsTopicID {
+					continue
+				}
+				for _, reqPartition := range reqTopic.Partitions {
+					if reqPartition.Partition != 0 || reqPartition.FetchOffset < 1 {
+						continue
+					}
+					respTopic := kmsg.NewFetchResponseTopic()
+					respTopic.Topic, respTopic.TopicID = reqTopic.Topic, reqTopic.TopicID
+					respPartition := kmsg.NewFetchResponseTopicPartition()
+					respPartition.Partition = reqPartition.Partition
+					respPartition.ErrorCode = kerr.FencedLeaderEpoch.Code
+					respTopic.Partitions = append(respTopic.Partitions, respPartition)
+					resp.Topics = append(resp.Topics, respTopic)
+				}
+			}
+			if len(resp.Topics) == 0 {
+				return nil, nil, false
+			}
+			fencedFetch.Store(true)
+			return resp, nil, true
+		})
+		h.cluster.ControlKey(kmsg.OffsetForLeaderEpoch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			epochReq := req.(*kmsg.OffsetForLeaderEpochRequest)
+			resp := epochReq.ResponseKind().(*kmsg.OffsetForLeaderEpochResponse)
+			for _, reqTopic := range epochReq.Topics {
+				if reqTopic.Topic != eventsTopic {
+					return nil, nil, false
+				}
+				respTopic := kmsg.NewOffsetForLeaderEpochResponseTopic()
+				respTopic.Topic = reqTopic.Topic
+				for _, reqPartition := range reqTopic.Partitions {
+					respPartition := kmsg.NewOffsetForLeaderEpochResponseTopicPartition()
+					respPartition.Partition = reqPartition.Partition
+					respPartition.LeaderEpoch = reqPartition.LeaderEpoch
+					respPartition.EndOffset = 0
+					respTopic.Partitions = append(respTopic.Partitions, respPartition)
+				}
+				resp.Topics = append(resp.Topics, respTopic)
+			}
+			answeredEpoch.Store(true)
+			return resp, nil, true
+		})
+
+		// A long idle timeout makes the startup timeout longer than the test timeout, so waiting for the lost
+		// offsets 1 to 5 would fail the test.
+		ph2 := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph2))
+		require.True(t, listedEndOffset.Load() && fencedFetch.Load() && answeredEpoch.Load(), "Kafka should have reported data loss")
+		require.Equal(t, float64(0), testutil.ToFloat64(ph2.snapshotLoadFailedAtStartup))
+		requirePerTenantSeries(t, ph2, map[string]uint64{tenantID: 2})
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph2))
+	})
+
 	t.Run("startup doesn't wait for snapshot records that were deleted by retention", func(t *testing.T) {
 		t.Parallel()
 
@@ -778,6 +962,7 @@ func newPartitionHandlerTestHelper(t *testing.T) *partitionHandlerTestHelper {
 
 		// Needed to run test helpers.
 		eventsKafkaReader: eventsKafkaReader,
+		cluster:           cluster,
 	}
 }
 
@@ -795,6 +980,7 @@ type partitionHandlerTestHelper struct {
 
 	// Needed to run test helpers.
 	eventsKafkaReader *kgo.Client
+	cluster           *kfake.Cluster
 
 	pidx int // Identify each partitionHandler in the logs.
 }
@@ -914,7 +1100,7 @@ func (b *erroringBucket) Get(context.Context, string) (io.ReadCloser, error) {
 	return nil, b.err
 }
 
-// Checks that data loss errors are reported but not returned, and that the first other fetch error is returned.
+// Checks that data loss errors are returned separately, and that the first other fetch error is returned.
 func TestFetchesErrIgnoringDataLoss(t *testing.T) {
 	errDataLoss := &kgo.ErrDataLoss{Topic: eventsTopic, Partition: 0, ConsumedTo: 10, ResetTo: 5}
 	fetches := func(errs ...error) kgo.Fetches {
@@ -927,7 +1113,7 @@ func TestFetchesErrIgnoringDataLoss(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		fetches          kgo.Fetches
-		expectedDataLoss bool
+		expectedDataLoss *kgo.ErrDataLoss
 		expectedErr      error
 	}{
 		"no errors": {
@@ -935,11 +1121,11 @@ func TestFetchesErrIgnoringDataLoss(t *testing.T) {
 		},
 		"only data loss": {
 			fetches:          fetches(errDataLoss),
-			expectedDataLoss: true,
+			expectedDataLoss: errDataLoss,
 		},
 		"data loss and another error": {
 			fetches:          fetches(errDataLoss, context.DeadlineExceeded),
-			expectedDataLoss: true,
+			expectedDataLoss: errDataLoss,
 			expectedErr:      context.DeadlineExceeded,
 		},
 		"returns the first other error": {
@@ -950,7 +1136,7 @@ func TestFetchesErrIgnoringDataLoss(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dataLoss, err := fetchesErrIgnoringDataLoss(tc.fetches, log.NewNopLogger())
 			require.Equal(t, tc.expectedDataLoss, dataLoss)
-			require.Equal(t, tc.expectedErr, err)
+			require.ErrorIs(t, err, tc.expectedErr)
 		})
 	}
 }
