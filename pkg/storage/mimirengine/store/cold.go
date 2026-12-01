@@ -62,6 +62,9 @@ type coldTenantIndex struct {
 	candidatesLock     sync.RWMutex
 	candidatesCache    map[uint64]cachedCandidates
 	candidatesPrevious map[uint64]cachedCandidates
+	// Which series the latest label windows see, by window, oldest first.
+	windowsSeenLock sync.Mutex
+	windowsSeen     []*windowSeen
 	// By block-local name id, where its entries are in the postings, found once: a lookup of a value then searches only
 	// its name's, and the ones of every entry of a name start from them. Each is (start+1)<<32 | end, zero until found.
 	nameRangesOnce sync.Once

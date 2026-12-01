@@ -102,6 +102,21 @@ func TestEngineKeepsOutOfOrderSamplesOlderThanTheRetentionLikeTheIngester(t *tes
 		for _, series := range want {
 			count += len(series.samples)
 		}
+		// Label lookups over a short window of the old range, like a metadata client's, see the same series.
+		for _, window := range [][2]int64{{old, old + 10*60_000}, {old - day.Milliseconds(), old - day.Milliseconds() + 10*60_000}} {
+			var names, values [2][]string
+			for i, head := range heads {
+				q, err := head.Querier(window[0], window[1])
+				require.NoError(t, err)
+				names[i], _, err = q.LabelNames(context.Background(), nil)
+				require.NoError(t, err)
+				values[i], _, err = q.LabelValues(context.Background(), "__name__", &storage.LabelHints{Limit: 10000})
+				require.NoError(t, err)
+				require.NoError(t, q.Close())
+			}
+			require.ElementsMatch(t, names[0], names[1], "label names over %v", window)
+			require.ElementsMatch(t, values[0], values[1], "label values over %v", window)
+		}
 		return count
 	}
 

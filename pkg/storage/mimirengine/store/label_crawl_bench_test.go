@@ -44,6 +44,25 @@ func BenchmarkEngineLabelValuesCrawl(b *testing.B) {
 						}
 					})
 				}
+				// Labels most series have: over a short window, most of a block's series of each value have no data in
+				// it.
+				b.Run(tc.name+"/shared", func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						for _, name := range []string{"cluster", "__name__"} {
+							q, err := head.Querier(tc.start, tc.end)
+							if err != nil {
+								b.Fatal(err)
+							}
+							if _, _, err = q.LabelValues(b.Context(), name, &storage.LabelHints{Limit: 10000}); err != nil {
+								b.Fatal(err)
+							}
+							if err = q.Close(); err != nil {
+								b.Fatal(err)
+							}
+						}
+					}
+				})
 			}
 		})
 	}

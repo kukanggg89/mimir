@@ -172,3 +172,49 @@ func BenchmarkColdLabelValuesFiniteSets(b *testing.B) {
 		}
 	}
 }
+
+// A label of few values, each on many series, has an index; over a window where most of the block's series have no
+// data, its series checked that aren't accepted soon outnumber the index's budget.
+func BenchmarkColdLabelValuesPastIndexBudget(b *testing.B) {
+	const total = 100_000
+	series := make([]frozenSeries, total)
+	for n := range series {
+		series[n] = frozen("tenant", [][2]string{{"__name__", "metric"}, {"group", fmt.Sprintf("group-%d", n%100)}, {"series", fmt.Sprintf("value-%06d", n)}}, [2]int64{10, 20}, [2]int64{100, 110})
+	}
+	block, err := buildColdBlock(b.TempDir(), 1, series)
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, block.close()) })
+	table := block.tenant("tenant")
+	all := make([]uint64, 0, total)
+	// Like a small out-of-order block of the window's range, which holds few of the block's series.
+	var few []uint64
+	for n := range table.seriesCount {
+		hash := block.labelsHash(table, n)
+		all = append(all, hash)
+		stored := block.seriesIn(table, n)
+		if value, _ := stored.lookup("group"); value == "group-0" {
+			few = append(few, hash)
+		}
+	}
+	slices.Sort(all)
+	slices.Sort(few)
+	for _, membership := range []struct {
+		name       string
+		hashes     []uint64
+		start, end int64
+		want       int
+	}{{"all", all, 0, 200, 100}, {"gap", all, 40, 50, 0}, {"few", few, 0, 200, 1}} {
+		b.Run(membership.name, func(b *testing.B) {
+			window := labelWindow{blocks: []emulatedBlock{{minTime: membership.start, maxTime: membership.end, series: membership.hashes}}}
+			check := map[string]struct{}{}
+			window.coldLabelValues(coldView{block}, "tenant", "group", nil, check, 0)
+			require.Len(b, check, membership.want)
+			b.ReportAllocs()
+			for b.Loop() {
+				values := map[string]struct{}{}
+				window.coldLabelValues(coldView{block}, "tenant", "group", nil, values, 0)
+				benchmarkColdValueCount = len(values)
+			}
+		})
+	}
+}

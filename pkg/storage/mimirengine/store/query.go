@@ -437,8 +437,31 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 	}
 	start, end := w.blocksRange()
 	verdicts := newRegexVerdicts(matchers)
+	// Whether the window sees a series is the same whatever the label and matchers: the tables remember it.
+	// The blocks are visited one after the other: the record of the last one's table spares a lookup per series.
+	// Both made when a lookup first checks a series: most finish without, from postings of a value or skipped blocks.
+	var key windowKey
+	keyed := false
+	var lastTable *coldTenantIndex
+	var lastSeen *windowSeen
+	recordOf := func(table *coldTenantIndex) *windowSeen {
+		if table != lastTable {
+			if !keyed {
+				key, keyed = keyOfWindow(w), true
+			}
+			lastTable, lastSeen = table, table.windowSeenBy(key)
+		}
+		return lastSeen
+	}
+	seen := func(block *coldBlock, table *coldTenantIndex, index int, series *coldSeries) bool {
+		check := func() bool { return series.hasData(start, end) && inBlocks(w.blocks, block.labelsHash(table, index)) }
+		if record := recordOf(table); record != nil {
+			return record.sees(index, check)
+		}
+		return check()
+	}
 	accept := func(block *coldBlock, table *coldTenantIndex, index int, series *coldSeries) bool {
-		return series.hasData(start, end) && matchesWithVerdicts(series, matchers, verdicts) && inBlocks(w.blocks, block.labelsHash(table, index))
+		return seen(block, table, index, series) && matchesWithVerdicts(series, matchers, verdicts)
 	}
 	nameHash, byName := metricNameHash(matchers)
 	var series coldSeries
@@ -461,7 +484,7 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 		if len(blockMatchers) != len(matchers) {
 			blockVerdicts := newRegexVerdicts(blockMatchers)
 			check = func(block *coldBlock, table *coldTenantIndex, index int, series *coldSeries) bool {
-				return series.hasData(start, end) && matchesWithVerdicts(series, blockMatchers, blockVerdicts) && inBlocks(w.blocks, block.labelsHash(table, index))
+				return seen(block, table, index, series) && matchesWithVerdicts(series, blockMatchers, blockVerdicts)
 			}
 		}
 		// Every series of a block the window holds has samples in it, so without matchers its values are all the
@@ -470,6 +493,36 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 		if len(blockMatchers) == 0 && len(w.blocks) == 0 && table.minTime >= start && table.maxTime <= end {
 			coldBlockValues(block, table, name, values, limit)
 			continue
+		}
+		// A window asked again without matchers, like a label crawl's, of which the table's series it sees are few:
+		// those only. Matchers' postings select fewer still.
+		if _, has := block.localIDs[name]; !has && len(blockMatchers) == 0 {
+			// None of the block's series has the label.
+			continue
+		} else if len(blockMatchers) == 0 {
+			if record := recordOf(table); record != nil && record.uses.Load() >= 2 {
+				few, isFew := record.complete(table.seriesCount, func(index int) bool {
+					s := block.seriesIn(table, index)
+					return s.hasData(start, end) && inBlocks(w.blocks, block.labelsHash(table, index))
+				})
+				if isFew {
+					local := block.localIDs[name]
+					for _, at := range few {
+						if limit.reached(values) {
+							return
+						}
+						series = block.seriesIn(table, int(at))
+						value, ok := series.lookupLocal(local)
+						if !ok {
+							continue
+						}
+						if _, dup := values[string(value)]; !dup && check(block, table, int(at), &series) {
+							values[string(value)] = struct{}{}
+						}
+					}
+					continue
+				}
+			}
 		}
 		if len(blockMatchers) == 1 && name != metricNameLabel {
 			matcher := &blockMatchers[0]
@@ -498,8 +551,10 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 		} else if index != nil && coldValuesByIndex(block, table, index, check, values, limit) {
 			continue
 		}
-		if index == nil && len(blockMatchers) == 0 {
-			// Too many values for the block's index: without matchers, a series of each of the label's postings.
+		if len(blockMatchers) == 0 {
+			// Without matchers, a series of each of the label's postings: the label has too many values for an index,
+			// or the index's series the window doesn't see outnumbered its budget, where the block's every series would
+			// otherwise be decoded, which a window over past blocks made most lookups of a label crawl do.
 			coldValuesByPostings(block, table, name, check, values, limit, nil)
 			continue
 		}
@@ -511,7 +566,7 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 			rest := slices.Delete(slices.Clone(blockMatchers), satisfied, satisfied+1)
 			restVerdicts := newRegexVerdicts(rest)
 			check = func(block *coldBlock, table *coldTenantIndex, index int, series *coldSeries) bool {
-				return series.hasData(start, end) && matchesWithVerdicts(series, rest, restVerdicts) && inBlocks(w.blocks, block.labelsHash(table, index))
+				return seen(block, table, index, series) && matchesWithVerdicts(series, rest, restVerdicts)
 			}
 		}
 		local, ok := block.localIDs[name]
