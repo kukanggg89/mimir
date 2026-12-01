@@ -4,6 +4,7 @@ package store
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
 
@@ -248,4 +250,84 @@ func BenchmarkSortByLabels(b *testing.B) {
 			})
 		}
 	}
+}
+
+// A series' chunks are given to queryRawChunks with those outside the query's range left out: they only took positions
+// among the series' chunks, which order those in the range the same without them. Out-of-order chunks that overlap
+// in-order ones, and each other, are merged the same way whatever else the series has, and a series with only its open
+// float chunk in the range gets that chunk.
+func TestRawChunksOfTheChunksInTheRangeAreThoseOfEveryChunk(t *testing.T) {
+	e := openEngine(t, t.TempDir(), differentialOptions{oooWindowMs: 6 * chunkRangeMs}, nil)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	r := rand.New(rand.NewPCG(7, 8))
+	const series, rounds, intervalMs = 12, 1200, 15_000
+	for round := range rounds {
+		app := e.Appender(t.Context())
+		for n := range series {
+			lset := promlabels.FromStrings("__name__", "metric", "n", strconv.Itoa(n))
+			ts := int64(round) * intervalMs
+			var err error
+			if n%4 == 3 {
+				_, err = app.Append(0, lset, 0, ts, 0, testHistogram(r, ts), nil, storage.AppendV2Options{})
+			} else {
+				_, err = app.Append(0, lset, 0, ts, float64(round), nil, nil, storage.AppendV2Options{})
+			}
+			require.NoError(t, err)
+			// Late samples, some at timestamps the series already has, over the last hours, but for a few series whose
+			// chunks are all in order.
+			if round > 0 && n%3 != 0 && r.IntN(3) == 0 {
+				late := ts - r.Int64N(min(ts, 4*chunkRangeMs)) - 1
+				_, err = app.Append(0, lset, 0, late-late%(intervalMs/3), float64(r.IntN(100)), nil, nil, storage.AppendV2Options{})
+				if err != nil {
+					require.ErrorIs(t, err, storage.ErrDuplicateSampleForTimestamp)
+				}
+			}
+		}
+		require.NoError(t, app.Commit())
+		if round%200 == 199 {
+			require.NoError(t, e.Compact(t.Context()))
+		}
+		if round%150 == 149 {
+			require.NoError(t, e.CompactOOOHead(t.Context()))
+		}
+	}
+	newest := int64(rounds-1) * intervalMs
+	var windows [][2]int64
+	for range 60 {
+		start := r.Int64N(newest + chunkRangeMs)
+		windows = append(windows, [2]int64{start, start + r.Int64N(2*chunkRangeMs)})
+	}
+	windows = append(windows, [2]int64{math.MinInt64, math.MaxInt64}, [2]int64{newest - 5*60_000, newest})
+	var buffer []chunks.Candidate
+	checked, withOutOfOrder, inOrder, headOnly := 0, 0, 0, 0
+	for index, shard := range e.store.shards {
+		shard.RLock()
+		if tenant := e.tenant(index); tenant != nil {
+			tenant.series.forEach(func(entry *seriesEntry) {
+				all := entry.series.chunks.toSlice()
+				if slices.ContainsFunc(all, func(meta ChunkMeta) bool { return meta.OutOfOrder }) {
+					withOutOfOrder++
+				}
+				if !entry.series.chunksUnordered && len(all) > 1 {
+					inOrder++
+				}
+				for _, window := range windows {
+					expected := queryRawChunks(&entry.series, all, nil, shard.disk, window[0], window[1], nil, &buffer)
+					inRange := entry.series.appendChunksOverlapping(nil, window[0], window[1])
+					require.Equal(t, expected, queryRawChunks(&entry.series, inRange, nil, shard.disk, window[0], window[1], nil, &buffer), "%s in %v", entry.labels, window)
+					checked++
+					// What a select takes for a series with only its open float chunk in the range, without merging.
+					if fh := entry.series.floatHead; len(inRange) == 0 && fh != nil && entry.series.extra == nil && fh.minTime <= window[1] && fh.lastTimestamp() >= window[0] {
+						require.Equal(t, []chunks.Chunk{{MinTime: fh.minTime, MaxTime: fh.lastTimestamp(), Encoding: int32(xorEncoding), Data: fh.appender.Bytes()}}, expected, "%s in %v", entry.labels, window)
+						headOnly++
+					}
+				}
+			})
+		}
+		shard.RUnlock()
+	}
+	require.Equal(t, series*len(windows), checked)
+	require.Positive(t, withOutOfOrder)
+	require.Positive(t, inOrder)
+	require.Positive(t, headOnly)
 }

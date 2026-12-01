@@ -4,6 +4,7 @@ package store
 
 import (
 	"math/bits"
+	"slices"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 )
@@ -97,6 +98,114 @@ func (l chunkList) appendTo(metas []ChunkMeta) []ChunkMeta {
 	return metas
 }
 
+// appendOverlapping appends the chunks overlapping [start, end] to metas, like appendTo of what overlaps. A query of the
+// last minutes of a series with hours of chunks keeps one or two: each chunk's deltas are still read, but the others
+// are no longer decoded, copied and classified only to be dropped.
+func (l chunkList) appendOverlapping(metas []ChunkMeta, start, end int64) []ChunkMeta {
+	if countersEnabled {
+		chunkListDecodes.Add(1)
+	}
+	rest := []byte(l)
+	var reference, minTime int64
+	for len(rest) > 0 {
+		reference += unzigzag(takeUvarint(&rest))
+		minTime += unzigzag(takeUvarint(&rest))
+		duration := int64(takeUvarint(&rest))
+		if minTime > end || minTime+duration < start {
+			skipUvarint(&rest)
+			rest = rest[1:]
+			continue
+		}
+		length := uint32(takeUvarint(&rest))
+		flags := rest[0]
+		rest = rest[1:]
+		metas = append(metas, ChunkMeta{
+			Ref:        chunks.Ref(reference),
+			MinTime:    minTime,
+			MaxTime:    minTime + duration,
+			Len:        length,
+			Encoding:   flags & 0x7f,
+			OutOfOrder: flags&0x80 != 0,
+		})
+	}
+	return metas
+}
+
+// appendOverlappingFromEnd is appendOverlapping of a list without out-of-order chunks, whose chunks end no sooner
+// than the ones before them, and whose last chunk has reference lastReference and min time lastMinTime. It reads the
+// list back from its end, and stops at the first chunk that ends before start, as all those before it do: a query of
+// the last minutes reads the newest chunk or two of hours of them.
+func (l chunkList) appendOverlappingFromEnd(metas []ChunkMeta, lastReference, lastMinTime, start, end int64) []ChunkMeta {
+	if countersEnabled {
+		chunkListDecodes.Add(1)
+	}
+	from := len(metas)
+	reference, minTime := lastReference, lastMinTime
+	for at := len(l); at > 0; {
+		flags := l[at-1]
+		length, lengthAt := uvarintBefore(l, at-1)
+		duration, durationAt := uvarintBefore(l, lengthAt)
+		if minTime+int64(duration) < start {
+			break
+		}
+		if minTime <= end {
+			metas = append(metas, ChunkMeta{Ref: chunks.Ref(reference), MinTime: minTime, MaxTime: minTime + int64(duration), Len: uint32(length), Encoding: flags & 0x7f})
+		}
+		minTimeDelta, minTimeAt := uvarintBefore(l, durationAt)
+		// The flags before it are an in-order chunk's, below 0x80.
+		referenceDelta, referenceAt := uvarintBefore(l, minTimeAt)
+		reference -= unzigzag(referenceDelta)
+		minTime -= unzigzag(minTimeDelta)
+		at = referenceAt
+	}
+	slices.Reverse(metas[from:])
+	return metas
+}
+
+// overlapsFromEnd reports whether a chunk overlaps [start, end], of a list appendOverlappingFromEnd reads, whose last
+// chunk has min time lastMinTime.
+func (l chunkList) overlapsFromEnd(lastMinTime, start, end int64) bool {
+	if countersEnabled {
+		chunkListDecodes.Add(1)
+	}
+	minTime := lastMinTime
+	for at := len(l); at > 0; {
+		_, lengthAt := uvarintBefore(l, at-1)
+		duration, durationAt := uvarintBefore(l, lengthAt)
+		if minTime+int64(duration) < start {
+			return false
+		}
+		if minTime <= end {
+			return true
+		}
+		minTimeDelta, minTimeAt := uvarintBefore(l, durationAt)
+		_, at = uvarintBefore(l, minTimeAt)
+		minTime -= unzigzag(minTimeDelta)
+	}
+	return false
+}
+
+// uvarintBefore decodes the varint ending at at, read back to where it starts, which it returns: only a varint's last
+// byte is below 0x80, and the byte before its first is either another varint's last or a chunk's flags, which are
+// below 0x80 for an in-order chunk.
+func uvarintBefore(l chunkList, at int) (value uint64, from int) {
+	at--
+	value = uint64(l[at])
+	for at > 0 && l[at-1] >= 0x80 {
+		at--
+		value = value<<7 | uint64(l[at]&0x7f)
+	}
+	return value, at
+}
+
+// lastDuration is the last chunk's max time less its min time, read back from the end of the list, which its length
+// and flags end.
+func (l chunkList) lastDuration() int64 {
+	_, lengthAt := uvarintBefore(l, len(l)-1)
+	duration, _ := uvarintBefore(l, lengthAt)
+	return int64(duration)
+}
+
 func (l chunkList) toSlice() []ChunkMeta {
 	return l.appendTo(nil)
 }
@@ -135,24 +244,6 @@ func (l *chunkList) pushAfter(meta ChunkMeta, lastReference, lastMinTime int64) 
 	*l = append(out, flags)
 }
 
-// retain keeps the chunks keep accepts.
-func (l *chunkList) retain(keep func(*ChunkMeta) bool) {
-	metas := l.toSlice()
-	kept := metas[:0]
-	all := true
-	for index := range metas {
-		if keep(&metas[index]) {
-			kept = append(kept, metas[index])
-		} else {
-			all = false
-		}
-	}
-	if all {
-		return
-	}
-	*l = chunkListFromMetas(kept)
-}
-
 func zigzag(value int64) uint64 {
 	return uint64((value << 1) ^ (value >> 63))
 }
@@ -181,6 +272,17 @@ func takeUvarint(bytes *[]byte) uint64 {
 			return value
 		}
 		shift += 7
+	}
+}
+
+// skipUvarint is takeUvarint of a value that isn't needed.
+func skipUvarint(bytes *[]byte) {
+	b := *bytes
+	for i := 0; ; i++ {
+		if b[i] < 0x80 {
+			*bytes = b[i+1:]
+			return
+		}
 	}
 }
 

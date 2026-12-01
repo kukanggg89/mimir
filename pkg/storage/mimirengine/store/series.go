@@ -4,6 +4,7 @@ package store
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -87,6 +88,10 @@ type Series struct {
 	// Whether out-of-order samples were written out to chunks since the out-of-order compaction last went over the
 	// series, so a pass that doesn't hold the shard locked all along still finds what was written after it looked.
 	oooChunked bool
+	// Whether a chunk of the list is out of order, or ends before one before it. A list without one ends with its
+	// newest chunk, from which a query of the last minutes reads it back, rather than decoding the hours before. In
+	// what was the padding before shardHash.
+	chunksUnordered bool
 	// Go's `labels.StableHash`, by which sharded queries pick series. Kept like Go's head keeps it:
 	// rehashing every series' labels for each query shard was a fifth of a busy ingester's CPU.
 	shardHash uint64
@@ -305,24 +310,30 @@ func (s *Series) maxTime() (int64, bool) {
 
 // hasDataIn reports whether any chunk, completed or open, overlaps [start, end].
 func (s *Series) hasDataIn(start, end int64) bool {
+	return s.completedChunkIn(start, end) || s.headOverlaps(start, end)
+}
+
+// completedChunkIn reports whether a completed chunk overlaps [start, end], read from the end of the list like
+// appendChunksOverlapping's.
+func (s *Series) completedChunkIn(start, end int64) bool {
+	if !s.chunksUnordered && int(s.chunksTailEnd) == len(s.chunks) {
+		return s.chunks.overlapsFromEnd(s.chunksTailMinTime, start, end)
+	}
 	it := s.chunks.iter()
 	for chunk, more := it.next(); more; chunk, more = it.next() {
 		if chunk.MinTime <= end && chunk.MaxTime >= start {
 			return true
 		}
 	}
-	return s.headOverlaps(start, end)
+	return false
 }
 
 // hasChunkIn is hasDataIn with the open out-of-order chunk split by encoding, as Prometheus's
 // reads split its out-of-order head chunk: a query only sees a series through chunks overlapping
 // its range, and a mixed chunk's first and last samples can straddle a range none of its parts do.
 func (s *Series) hasChunkIn(start, end int64) bool {
-	it := s.chunks.iter()
-	for chunk, more := it.next(); more; chunk, more = it.next() {
-		if chunk.MinTime <= end && chunk.MaxTime >= start {
-			return true
-		}
+	if s.completedChunkIn(start, end) {
+		return true
 	}
 	if s.floatHead != nil && s.floatHead.minTime <= end && s.floatHead.lastTimestamp() >= start {
 		return true
@@ -366,11 +377,21 @@ func (s *Series) histogramSamples() ([]mimirpb.Histogram, error) {
 	return s.histogram().Samples()
 }
 
-// setChunks replaces the series' chunk list; every assignment goes through it, so the tail kept
-// for pushChunk never describes another list.
-func (s *Series) setChunks(list chunkList) {
-	s.chunks = list
-	s.chunksTailEnd = -1
+// setChunks replaces the series' chunk list with metas; every assignment goes through it, so the
+// tail kept for pushChunk never describes another list, and whether the list is in order is the
+// list's. Both are taken from metas, which restoring every series' list from a snapshot decoded
+// again otherwise.
+func (s *Series) setChunks(metas []ChunkMeta) {
+	s.chunks = chunkListFromMetas(metas)
+	s.chunksTailRef, s.chunksTailMinTime, s.chunksUnordered = 0, 0, false
+	maxTime := int64(math.MinInt64)
+	for index := range metas {
+		meta := &metas[index]
+		s.chunksUnordered = s.chunksUnordered || meta.OutOfOrder || meta.MaxTime < maxTime
+		maxTime = max(maxTime, meta.MaxTime)
+		s.chunksTailRef, s.chunksTailMinTime = int64(meta.Ref), meta.MinTime
+	}
+	s.chunksTailEnd = int32(len(s.chunks))
 }
 
 // pushChunk adds a chunk after the series' others.
@@ -378,7 +399,35 @@ func (s *Series) pushChunk(meta ChunkMeta) {
 	if int(s.chunksTailEnd) != len(s.chunks) {
 		s.chunksTailRef, s.chunksTailMinTime = s.chunks.last()
 	}
+	switch {
+	case s.chunks.isEmpty():
+		s.chunksUnordered = meta.OutOfOrder
+	case !s.chunksUnordered:
+		s.chunksUnordered = meta.OutOfOrder || meta.MaxTime < s.chunksTailMinTime+s.chunks.lastDuration()
+	}
 	s.chunks.pushAfter(meta, s.chunksTailRef, s.chunksTailMinTime)
 	s.chunksTailRef, s.chunksTailMinTime = int64(meta.Ref), meta.MinTime
 	s.chunksTailEnd = int32(len(s.chunks))
+}
+
+// retainChunks keeps the chunks keep accepts.
+func (s *Series) retainChunks(keep func(*ChunkMeta) bool) {
+	metas := s.chunks.toSlice()
+	kept := metas[:0]
+	for index := range metas {
+		if keep(&metas[index]) {
+			kept = append(kept, metas[index])
+		}
+	}
+	if len(kept) < len(metas) {
+		s.setChunks(kept)
+	}
+}
+
+// appendChunksOverlapping appends the series' completed chunks overlapping [start, end] to metas, in the list's order.
+func (s *Series) appendChunksOverlapping(metas []ChunkMeta, start, end int64) []ChunkMeta {
+	if s.chunksUnordered || int(s.chunksTailEnd) != len(s.chunks) {
+		return s.chunks.appendOverlapping(metas, start, end)
+	}
+	return s.chunks.appendOverlappingFromEnd(metas, s.chunksTailRef, s.chunksTailMinTime, start, end)
 }

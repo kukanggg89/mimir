@@ -1116,7 +1116,7 @@ func inferPreV4Flags(series *Series) {
 			inOrderMax = chunk.MaxTime
 		}
 	}
-	series.setChunks(chunkListFromMetas(metas))
+	series.setChunks(metas)
 	var (
 		float    int64
 		hasFloat bool
@@ -1327,7 +1327,7 @@ func readSeries(r *snapshotReader, version int, tenantID string, t *tenant, imag
 			meta.OutOfOrder = flag == 1
 		}
 	}
-	series.setChunks(chunkListFromMetas(metas))
+	series.setChunks(metas)
 	hasFloat, err := r.u8()
 	if err != nil {
 		return err

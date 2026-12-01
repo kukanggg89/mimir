@@ -418,20 +418,23 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 		}
 		matchHead(func(entry *seriesEntry) bool {
 			series := &entry.series
-			metas = series.chunks.appendTo(metas[:0])
-			overlaps := false
-			for index := range metas {
-				if metas[index].MinTime <= end && metas[index].MaxTime >= start {
-					overlaps = true
-					break
-				}
-			}
-			if !overlaps {
-				overlaps = series.headOverlaps(start, end)
-			}
+			// Only the chunks in the range: the others would only be counted, and the positions they took among a
+			// series' chunks only order those of the range the same way.
+			metas = series.appendChunksOverlapping(metas[:0], start, end)
 			coldChunks, hasCold := coldSelected.take(entry.labels)
-			if !overlaps && !hasCold {
-				return true
+			if len(metas) == 0 && !hasCold {
+				if fh := series.floatHead; fh != nil && series.extra == nil {
+					// Most series of a query of the last minutes: their open float chunk is all they have in the range,
+					// which is what merging it with nothing gives.
+					if fh.minTime <= end && fh.lastTimestamp() >= start {
+						scratch = append(scratch[:0], chunks.Chunk{MinTime: fh.minTime, MaxTime: fh.lastTimestamp(), Encoding: int32(xorEncoding), Data: fh.appender.Bytes()})
+						add(rawSeries{entry.labels, copyOut(scratch)})
+					}
+					return true
+				}
+				if !series.headOverlaps(start, end) {
+					return true
+				}
 			}
 			scratch = seriesChunks(series, coldChunks, metas)
 			if len(scratch) > 0 {

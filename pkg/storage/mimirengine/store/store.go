@@ -203,7 +203,7 @@ func shardFor(hash uint64, shards int) int {
 // pruneRetained is pruneSeries for an engine's series in store shard shard: what kept keeps of its chunks stay, and
 // its out-of-order head, which retention leaves alone, like Prometheus's.
 func pruneRetained(series *Series, hash uint64, kept *retained, shard int) bool {
-	series.chunks.retain(func(chunk *ChunkMeta) bool { return kept.keepsSeries(*chunk, shard, hash) })
+	series.retainChunks(func(chunk *ChunkMeta) bool { return kept.keepsSeries(*chunk, shard, hash) })
 	cutoff := kept.cutoffOf(hash)
 	if series.floatHead != nil && series.floatHead.lastTimestamp() < cutoff {
 		series.floatHead = nil

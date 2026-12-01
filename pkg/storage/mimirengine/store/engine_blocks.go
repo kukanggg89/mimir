@@ -515,7 +515,7 @@ func splitChunks(series *Series, disk *chunks.DiskMapper, cuts func(meta ChunkMe
 		}
 	}
 	if changed {
-		series.setChunks(chunkListFromMetas(out))
+		series.setChunks(out)
 	}
 	return nil
 }
